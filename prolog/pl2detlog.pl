@@ -17,7 +17,9 @@
               dropped;
       mnn     Detlog MNN: Detlog plus the MNN rewrites -- clauses told apart by guard tests,
               first-answer versions p__first/N, tabling of pure tree recursion (MEMO), the
-              accumulator rewrite of append-recursion, facts as data.
+              accumulator rewrite of append-recursion, facts as data, and SUPEROPT:
+              recurrences and sums over between/3 replaced by the cheapest proved closed
+              form, found by an exhaustive search by cost.
 
     Proofs are kept out of the code: each rewrite's side conditions are checked here and
     listed in PROOFS.txt in the output folder, and the compile step checks that every form
@@ -29,7 +31,8 @@
             pl2detlog_convert/3,      % +File, +Form, +Options
             pl2detlog_compile/2,      % +File, +Options
             pl2detlog_check/3,        % +File, +Options, -Results
-            pl2detlog_cli/1           % +Argv
+            pl2detlog_cli/1,          % +Argv
+            pl2detlog_so_verify/6     % +Base, +BaseValue, +Step, +S1, +N, +ClosedForm
           ]).
 
 :- use_module(library(lists)).
@@ -362,7 +365,8 @@ drop_aux(K) :-
              retractall(pred_key(A, _)), retractall(dbv(ncl, A, _, _, _)) )).
 
 norm_clause(K, (H :- B)) :-
-    conj_list(B, Gs0),
+    conj_list(B, Gs00),
+    so_source_goals(K, Gs00, Gs0),
     norm_goals(Gs0, [], K, H, Gs1),
     cut_kind(Gs1, K, H, Kind),
     db_put(ncl, K, cl(H, Kind)).
@@ -1368,6 +1372,349 @@ tree_recursive(K) :-
 self_call(K, u(G)) :- key(G, K).
 
                  /*******************************
+                 *   MNN SUPEROPTIMISATION      *
+                 *******************************/
+
+%   SUPEROPT finds the cheapest proved expression for a computation, in the manner of a
+%   superoptimiser (Massalin, 1987), but at the level of algorithms.  It draws on the other
+%   MNN tools:
+%     - types (Study 1): the closed form is guarded by integer/1, and every other call falls
+%       back to the original clauses, so behaviour outside the integers is unchanged;
+%     - induction (Study 2): a recurrence's closed form is proved by its base case and its
+%       step identity, with the measure N - Base decreasing by 1;
+%     - search then prove (Study 3): candidate expressions are enumerated by cost and kept
+%       only if their polynomial normal form equals the target;
+%     - loops (Study 4): aggregate_all(sum(E), between(L, H, I), S) and
+%       findall(E, between(L, H, I), Es), sum_list(Es, S) become closed forms;
+%     - cut-free code (Study 6): the guard becomes if_commit/3 in Detlog;
+%     - closed forms (Study 8): the target polynomial is fitted exactly and proved;
+%     - keep only if checked (Study 10): compile/check keep a form only if its output is
+%       Prolog's.
+%
+%   The search is exhaustive by cost over expressions built from the variable, the
+%   constants 1, 2, 3 and the target's coefficients, with + and - (cost 1) and * (cost 2),
+%   whose intermediate polynomials have degree at most the target's and coefficients at
+%   most max(3, the largest target coefficient) in size.  The first expression found is
+%   therefore the cheapest in that grammar.  If the search reaches its bound first, the
+%   Horner form is used and labelled as such.
+
+%   ---- univariate polynomials: lists of coefficients, constant term first ----
+
+up_trim(P0, P) :- reverse(P0, R0), up_drop0(R0, R), reverse(R, P).
+up_drop0([0|T], R) :- !, up_drop0(T, R).
+up_drop0(R, R).
+
+up_add([], B, B) :- !.
+up_add(A, [], A) :- !.
+up_add([X|A], [Y|B], [Z|C]) :- Z is X + Y, up_add(A, B, C).
+
+up_neg(A, B) :- maplist([X, Y]>>(Y is -X), A, B).
+up_sub(A, B, C) :- up_neg(B, NB), up_add(A, NB, C0), up_trim(C0, C).
+up_plus(A, B, C) :- up_add(A, B, C0), up_trim(C0, C).
+
+up_mul([], _, []) :- !.
+up_mul(_, [], []) :- !.
+up_mul([X|A], B, C) :-
+    maplist([Y, Z]>>(Z is X * Y), B, XB),
+    up_mul(A, B, AB),
+    up_add(XB, [0|AB], C0), up_trim(C0, C).
+
+up_eval([], _, 0).
+up_eval([C|Cs], X, V) :- up_eval(Cs, X, V0), V is C + X * V0.
+
+%   p(x) -> p(x + K)
+up_shift(P, K, Q) :- up_compose(P, [K, 1], Q).
+up_compose([], _, []).
+up_compose([C|Cs], Q, R) :- up_compose(Cs, Q, R0), up_mul(Q, R0, R1), up_plus([C], R1, R).
+
+%   expression -> polynomial in one variable V (a Prolog variable); fails on anything else
+expr_up(E, V, P) :- var(E), !, E == V, P = [0, 1].
+expr_up(E, _, P) :- integer(E), !, up_trim([E], P).
+expr_up(A + B, V, P) :- !, expr_up(A, V, PA), expr_up(B, V, PB), up_plus(PA, PB, P).
+expr_up(A - B, V, P) :- !, expr_up(A, V, PA), expr_up(B, V, PB), up_sub(PA, PB, P).
+expr_up(- A, V, P) :- !, expr_up(A, V, PA), up_sub([], PA, P).
+expr_up(A * B, V, P) :- !, expr_up(A, V, PA), expr_up(B, V, PB), up_mul(PA, PB, P).
+expr_up(A ^ K, V, P) :- integer(K), K >= 0, K =< 8, !,
+    expr_up(A, V, PA), length(Ks, K), foldl([_, X0, X]>>up_mul(PA, X0, X), Ks, [1], P).
+
+%   E = S1 + g(N): g as a polynomial in N, if S1 occurs exactly as one added term
+step_addend(E, S1, N, G) :-
+    copy_term(E-S1-N, E1-S1c-Nc), S1c = 0,
+    expr_up(E1, Nc, G),
+    copy_term(E-S1-N, E2-S2-N2), S2 = 1,
+    expr_up(E2, N2, G1),
+    up_sub(G1, G, [1]),          % E is linear in S1 with coefficient 1
+    copy_term(E-S1-N, E3-S3-N3), S3 = 2,
+    expr_up(E3, N3, G2),
+    up_sub(G2, G, [2]).
+
+%   exact interpolation through (X0, Y0), (X0+1, Y1), ...: Newton forward differences
+interp(X0, Ys, P) :-
+    diffs(Ys, Ds),
+    newton(Ds, 0, X0, [], P0), up_trim(P0, P).
+
+diffs([], []).
+diffs([Y|Ys], [Y|Ds]) :- succ_diff([Y|Ys], Next), diffs(Next, Ds).
+succ_diff([_], []) :- !.
+succ_diff([], []) :- !.
+succ_diff([A, B|T], [D|R]) :- D is B - A, succ_diff([B|T], R).
+
+%   P(x) = sum_k D_k * C(x - X0, k)
+newton([], _, _, P, P).
+newton([D|Ds], K, X0, Acc, P) :-
+    binom_up(K, X0, B),
+    maplist([C, C1]>>(C1 is D * C), B, DB),
+    up_plus(Acc, DB, Acc1),
+    K1 is K + 1,
+    newton(Ds, K1, X0, Acc1, P).
+
+%   C(x - X0, k) as a polynomial in x (rational coefficients)
+binom_up(0, _, [1]) :- !.
+binom_up(K, X0, P) :-
+    numlist(1, K, Is),
+    foldl([I, A, B]>>(J is -X0 - I + 1, up_mul(A, [J, 1], B)), Is, [1], Num),
+    fact(K, F),
+    maplist([C, C1]>>(C1 is C rdiv F), Num, P).
+fact(0, 1) :- !.
+fact(N, F) :- N1 is N - 1, fact(N1, F1), F is N * F1.
+
+%   scale a rational polynomial to integer coefficients: P = Q / D
+up_integral(P, Q, D) :-
+    foldl([C, L0, L]>>(rational(C, _, Den), L is lcm(L0, Den)), P, 1, D),
+    maplist([C, I]>>(I is C * D), P, Q).
+
+%   ---- the superoptimising search ----
+
+so_cost(+, 1).
+so_cost(-, 1).
+so_cost(*, 2).
+
+%   superopt(+TargetIntPoly, +Var, -Expr, -Cost, -How)
+superopt([], _, 0, 0, optimal) :- !.
+superopt([C], _, C, 0, optimal) :- !.
+superopt(T, V, Expr, Cost, How) :-
+    length(T, L), Deg is L - 1,
+    foldl([C, M0, M]>>(M is max(M0, abs(C))), T, 3, Bound),
+    findall(C, ( member(C0, T), C is abs(C0), C > 0, C =< 20 ), Cs0),
+    sort([1, 2, 3|Cs0], Cs),
+    horner(T, V, HExpr, HCost),
+    MaxCost is min(HCost - 1, 14),
+    empty_assoc(Seen0),
+    findall(P-e(x), P = [0, 1], L0a),
+    findall([C]-e(C), member(C, Cs), L0b),
+    append(L0a, L0b, Level0),
+    foldl([P-_, S0, S]>>put_assoc(P, S0, 0, S), Level0, Seen0, Seen1),
+    so_search(1, MaxCost, T, Deg, Bound, [0-Level0], Seen1, 0, Result),
+    (   Result = found(E, Cost)
+    ->  so_expr(E, V, Expr), How = optimal
+    ;   Result = searched(Done),
+        Expr = HExpr, Cost = HCost,
+        (   Done >= HCost - 1 -> How = optimal ; How = horner(Done) )
+    ).
+
+%   Levels: list of Cost-[Poly-ExprTree].  Result is found(Tree, Cost), or searched(C):
+%   every expression of cost C or less was enumerated and none equals T.
+so_search(C, MaxCost, _, _, _, _, _, _, searched(Done)) :- C > MaxCost, !, Done is C - 1.
+so_search(C, MaxCost, T, Deg, Bound, Levels, Seen, N0, Result) :-
+    findall(P-Tree,
+            ( member(Op, [+, -, *]), so_cost(Op, OC), A is C - OC, A >= 0,
+              between(0, A, CA), CB is A - CA,
+              ( Op == - -> true ; CA =< CB ),
+              memberchk(CA-LA, Levels), memberchk(CB-LB, Levels),
+              member(PA-TA, LA), member(PB-TB, LB),
+              so_apply(Op, PA, PB, P),
+              length(P, LP), LP - 1 =< Deg,
+              forall(member(X, P), abs(X) =< Bound),
+              Tree =.. [Op, TA, TB] ),
+            Raw),
+    so_new(Raw, Seen, Seen1, [], New),
+    length(New, NN), N1 is N0 + NN,
+    (   member(T-Tree, New)
+    ->  Result = found(Tree, C)
+    ;   N1 > 300000
+    ->  Result = searched(C)
+    ;   C1 is C + 1,
+        so_search(C1, MaxCost, T, Deg, Bound, [C-New|Levels], Seen1, N1, Result)
+    ).
+
+so_apply(+, A, B, C) :- up_plus(A, B, C).
+so_apply(-, A, B, C) :- up_sub(A, B, C).
+so_apply(*, A, B, C) :- up_mul(A, B, C).
+
+so_new([], S, S, Acc, New) :- reverse(Acc, New).
+so_new([P-T|R], S0, S, Acc, New) :-
+    (   get_assoc(P, S0, _) -> so_new(R, S0, S, Acc, New)
+    ;   put_assoc(P, S0, 1, S1), so_new(R, S1, S, [P-T|Acc], New)
+    ).
+
+so_expr(e(x), V, V) :- !.
+so_expr(e(C), _, C) :- !.
+so_expr(T, V, E) :- T =.. [Op, A, B], so_expr(A, V, EA), so_expr(B, V, EB), E =.. [Op, EA, EB].
+
+%   Horner form and its cost under the same model
+horner(T, V, E, Cost) :- reverse(T, [Lead|Rest]), horner_(Rest, V, Lead, E, 0, Cost).
+horner_([], _, E, E, C, C).
+horner_([K|Ks], V, Acc, E, C0, C) :-
+    (   Acc == 1 -> M = V, C1 = C0 ; M = Acc * V, C1 is C0 + 2 ),
+    (   K =:= 0 -> E1 = M, C2 = C1
+    ;   K > 0 -> E1 = M + K, C2 is C1 + 1
+    ;   K1 is -K, E1 = M - K1, C2 is C1 + 1
+    ),
+    horner_(Ks, V, E1, E, C2, C).
+
+%   Closed form expression for P/D in the variable V
+so_formula(P, V, Expr, Cost, How) :-
+    up_integral(P, Q, D),
+    superopt(Q, V, E, C0, How),
+    (   D =:= 1 -> Expr = E, Cost = C0 ; Expr = E // D, Cost is C0 + 4 ).
+
+%   ---- rule 1: a counting-down recurrence with an added polynomial ----
+%   p(B0, V0).  p(N, S) :- N > B0, N1 is N - 1, p(N1, S1), S is S1 + g(N).
+%   Closed form F with F(B0) = V0 and F(N) - F(N - 1) = g(N) for all N (a polynomial
+%   identity), so by induction on N - B0, p(N, S) <=> S = F(N) for every integer N >= B0,
+%   and p fails for integers below B0.
+
+superopt_recurrences :-
+    forall(( conv_key(K), K = Name/2, \+ aux_of(K, _), ncls(K, Cls),
+             rec_shape(K, Cls, B0, V0, G) ),
+           ignore(catch(so_rewrite_rec(Name, Cls, B0, V0, G), _, true))).
+
+rec_shape(Name/2, [cl(H1, plain([])), cl(H2, plain(Gs))], B0, V0, G) :-
+    H1 =.. [Name, B0, V0], integer(B0), integer(V0),
+    H2 =.. [Name, N, S], var(N), var(S), N \== S,
+    length(Gs, 4),
+    member(b(Guard), Gs), rec_guard(Guard, N, B0),
+    nth1(IDec, Gs, b(N1 is Dec)), var(N1), dec_of(Dec, N),
+    nth1(IRec, Gs, u(Rec)), Rec =.. [Name, N1r, S1], N1r == N1, var(S1),
+    nth1(IStep, Gs, b(S2 is E)), S2 == S, IDec < IRec, IRec < IStep,
+    term_variables(E, EV), forall(member(X, EV), ( X == S1 ; X == N )),
+    step_addend(E, S1, N, G).
+
+rec_guard(N0 > B, N, B) :- N0 == N.
+rec_guard(B < N0, N, B) :- N0 == N.
+rec_guard(N0 >= B1, N, B) :- N0 == N, integer(B1), B1 =:= B + 1.
+rec_guard(B1 =< N0, N, B) :- N0 == N, integer(B1), B1 =:= B + 1.
+rec_guard(N0 =\= B, N, B) :- N0 == N, fail.          % not enough: N < B0 would not stop
+
+dec_of(N0 - 1, N) :- N0 == N.
+dec_of(N0 + -1, N) :- N0 == N.
+
+so_rewrite_rec(Name, Cls, B0, V0, G) :-
+    length(G, LG), NPts is LG + 1,        % F has degree deg(g) + 1
+    rec_values(B0, V0, G, NPts, Ys),
+    interp(B0, Ys, F),
+    up_eval(F, B0, FB0), FB0 =:= V0,                  % base case
+    up_shift(F, -1, Fm1), up_sub(F, Fm1, Diff), up_trim(G, G1), Diff == G1,   % step identity
+    fresh('N', N), fresh('S', S),
+    so_formula(F, N, Expr, Cost, How),
+    format(atom(FB), '~w__so', [Name]),
+    retractall(dbv(ncl, Name/2, _, _, _)),
+    H =.. [Name, N, S], Fb =.. [FB, N, S],
+    db_put(ncl, Name/2, cl(H, commit([b(integer(N))], [b(N >= B0), b(S is Expr)]))),
+    db_put(ncl, Name/2, cl(H, plain([u(Fb)]))),
+    aggregate_all(count, pred_key(_, _), I),
+    assertz(pred_key(FB/2, I)), assertz(aux_of(FB/2, Name/2)), assertz(aux_root(FB/2, Name/2)),
+    forall(member(cl(Hd, Kd), Cls), ( so_rename(Name, FB, Hd-Kd, Hd1-Kd1), db_put(ncl, FB/2, cl(Hd1, Kd1)) )),
+    so_note(Name/2, recurrence(B0, V0), F, Expr, Cost, How).
+
+rec_values(B0, V0, G, NPts, Ys) :-
+    numlist(1, NPts, Is),
+    foldl([I, Acc-L0, Acc1-[Acc1|L0]]>>(X is B0 + I, up_eval(G, X, GX), Acc1 is Acc + GX),
+          Is, V0-[V0], _-RYs),
+    reverse(RYs, Ys).
+
+so_rename(Old, New, T0, T) :-
+    (   compound(T0)
+    ->  T0 =.. [F|As], maplist(so_rename(Old, New), As, As1),
+        ( F == Old, length(As, 2) -> T =.. [New|As1] ; T =.. [F|As1] )
+    ;   T = T0
+    ).
+
+%   ---- rule 2: sums over between/3 (Loop2's generators) ----
+%   Sum_{I=L..H} e(I) = G(H) - G(L-1) with G(-1) = 0 and G(x) - G(x-1) = e(x), for H >= L - 1;
+%   the empty sum (H < L) is 0.  Applied to the source clause before normalisation, for
+%   Detlog MNN only.
+
+so_source_goals(K, Gs0, Gs) :-
+    (   form(mnn), \+ aux_of(K, _) -> so_goals(Gs0, K, Gs) ; Gs = Gs0 ).
+
+so_goals([], _, []).
+so_goals([aggregate_all(sum(E), between(L, H, I), S)|Gs], K, [New|Rest]) :-
+    so_sum(E, L, H, I, S, aggregate_all(sum(E), between(L, H, I), S), K, New), !,
+    so_goals(Gs, K, Rest).
+so_goals([findall(E, between(L, H, I), Es), sum_list(Es1, S)|Gs], K, [New|Rest]) :-
+    Es1 == Es, var(Es), \+ so_occurs_in(Es, Gs),
+    so_sum(E, L, H, I, S, (findall(E, between(L, H, I), Es), sum_list(Es, S)), K, New), !,
+    so_goals(Gs, K, Rest).
+so_goals([findall(Q, (between(L, H, I), Q1 is E), Es), sum_list(Es1, S)|Gs], K, [New|Rest]) :-
+    Q1 == Q, var(Q), Es1 == Es, var(Es), \+ so_occurs_in(Es, Gs),
+    so_sum(E, L, H, I, S, (findall(Q, (between(L, H, I), Q1 is E), Es), sum_list(Es, S)), K, New), !,
+    so_goals(Gs, K, Rest).
+so_goals([G|Gs], K, [G|Rest]) :- so_goals(Gs, K, Rest).
+
+so_occurs_in(V, T) :- term_variables(T, Vs), member(W, Vs), W == V, !.
+
+so_sum(E, L, H, I, S, Orig, K, New) :-
+    var(I), var(S), ( var(L) ; integer(L) ), ( var(H) ; integer(H) ),
+    term_variables(E, EV), forall(member(X, EV), X == I),
+    expr_up(E, I, Ep),
+    length(Ep, LE), NPts is LE + 1,
+    numlist(0, NPts, Xs0),
+    foldl([X, A-L0, A1-[A1|L0]]>>(up_eval(Ep, X, V), A1 is A + V), Xs0, 0-[], _-RYs),
+    reverse(RYs, Ys),                                % G(0), G(1), ...
+    interp(0, Ys, Gp),
+    up_eval(Gp, -1, Gm1), Gm1 =:= 0,                 % G(-1) = 0
+    up_shift(Gp, -1, Gs1), up_sub(Gp, Gs1, D), D == Ep,   % G(x) - G(x-1) = e(x)
+    fresh('X', X),
+    so_formula(Gp, X, Ex, Cost, How),
+    copy_term(X-Ex, H-EH),
+    (   integer(L)
+    ->  LM1 is L - 1, up_eval(Gp, LM1, GL), Formula = EH - GL, Guard = integer(H)
+    ;   so_formula(Gs1, X, ExL, _, _), copy_term(X-ExL, L-EL),   % G(L-1) as a polynomial in L
+        Formula = EH - EL, Guard = (integer(L), integer(H))
+    ),
+    New = ( Guard -> ( H < L -> S = 0 ; S is Formula ) ; Orig ),
+    so_note(K, sum(E, I), Gp, Ex, Cost, How).
+
+%   pl2detlog_so_verify(+B0, +V0, +Step, +S1, +N, +Closed): an independent check of a
+%   SUPEROPT recurrence, from the source's base and step and the emitted closed form alone
+%   (no search): Closed is a polynomial expression in N, or one divided exactly (//) by a
+%   positive integer.  It checks Closed(B0) = V0 and Closed(N) - Closed(N-1) = Step - S1.
+pl2detlog_so_verify(B0, V0, Step, S1, N, Closed) :-
+    step_addend(Step, S1, N, G),
+    (   Closed = Inner // D, integer(D), D > 0 -> true ; Inner = Closed, D = 1 ),
+    expr_up(Inner, N, Q),
+    maplist([C, R]>>(R is C rdiv D), Q, F),
+    up_eval(F, B0, FB0), FB0 =:= V0,
+    up_shift(F, -1, Fm1), up_sub(F, Fm1, Diff),
+    up_trim(G, G1), Diff == G1.
+
+%   ---- notes for PROOFS.txt ----
+so_note(K, What, P, Expr, Cost, How) :-
+    up_poly_text(P, PT),
+    with_output_to(atom(ET), print_expr(Expr)),
+    (   How == optimal -> HT = 'cheapest expression in the search grammar'
+    ;   How = horner(C) -> format(atom(HT), 'Horner form (search complete to cost ~w only)', [C])
+    ),
+    (   What = recurrence(B0, V0)
+    ->  format(atom(N), 'MNN superopt: recurrence with base ~w -> ~w closed as F(N) = ~w; proved: F(~w) = ~w and F(N) - F(N-1) = step (polynomial identity), induction on N - ~w; used when integer(N), else the original clauses; expression ~w, cost ~w, ~w', [B0, V0, PT, B0, V0, B0, ET, Cost, HT])
+    ;   What = sum(E0, I0)
+    ->  copy_term_nat(E0-I0, E-x), with_output_to(atom(EA), print_expr(E)),
+        format(atom(N), 'MNN superopt: sum of ~w over between/3 closed as G(H) - G(L-1), G(x) = ~w; proved: G(-1) = 0 and G(x) - G(x-1) = e(x) (polynomial identity); empty range gives 0; used when L and H are integers; G written as ~w, cost ~w, ~w', [EA, PT, ET, Cost, HT])
+    ),
+    assertz(note(K, N)).
+
+print_expr(E) :- copy_term_nat(E, E1), term_variables(E1, Vs), maplist(=(x), Vs), write_term(E1, [quoted(false), spacing(next_argument)]).
+
+up_poly_text(P, T) :-
+    findall(S, ( nth0(I, P, C), C =\= 0, mono_text(C, I, S) ), Ss),
+    ( Ss == [] -> T = '0' ; atomic_list_concat(Ss, ' + ', T) ).
+mono_text(C, 0, S) :- !, format(atom(S), '~w', [C]).
+mono_text(C, 1, S) :- !, format(atom(S), '~w*x', [C]).
+mono_text(C, I, S) :- format(atom(S), '~w*x^~w', [C, I]).
+
+
+                 /*******************************
                  *          CONVERSION          *
                  *******************************/
 
@@ -1379,6 +1726,7 @@ convert_form(Form) :-
     modes, effects, infinite, dets,
     (   Form == mnn
     ->  accumulate,
+        superopt_recurrences,
         (   note(_, _) -> modes, effects, infinite, dets ; true ),
         memo
     ;   true

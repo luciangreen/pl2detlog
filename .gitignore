@@ -6,3 +6,4 @@ node_modules/
 .pl2detlog_bench_tmp/
 test/prolog/multi/main_detlog/
 test/prolog/multi/main_mnn/
+.pl2detlog_superopt_tmp/

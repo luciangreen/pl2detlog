@@ -19,6 +19,10 @@ query(queens, "queens(8, Qs), print(Qs), nl").
 query(queens, "forall(queens(6, Qs), (print(Qs), nl))").
 query(splice, "forall(pin(A, B, C), (print(A-B-C), nl))").
 query(unfold, "forall(anc(X, dee), (print(X), nl))").
+query(sums, "sumto(10000, S), print(S), nl").
+query(sums, "sumsq(10000, S), print(S), nl").
+query(sums, "range_sum(1, 100000, S), print(S), nl").
+query(sums, "range_sq(1, 100000, S), print(S), nl").
 
 main(_) :-
     nb_getval(bench_dir, D),

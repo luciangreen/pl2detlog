@@ -141,7 +141,8 @@ queens(N, Qs) :-                           queens__first(N, Qs) :-
   - *UNFOLD*: a call of a one-clause predicate whose body is pure builtins is replaced by that body;
   - *FUSE*: a builtin generator whose conjunction continues with builtins and deterministic goals is enumerated lazily by the runtime (`dl_fused_first/2`, `dl_fused_all/5`). The answers and their order are the same, and no answer list is built;
   - *facts as data*: the answers of a nondeterministic predicate of facts are `dl_match(Facts, Call, ...)`;
-  - first answers of a goal followed only by goals that cannot fail (`write/1`, `X is E`, ...) call `p__first` directly.
+  - first answers of a goal followed only by goals that cannot fail (`write/1`, `X is E`, ...) call `p__first` directly;
+  - *SUPEROPT*: a counting-down recurrence with an added polynomial step, and a sum over `between/3`, are replaced by the cheapest proved closed form (see below).
 
 **Proofs, sparingly.** The code carries one comment line per rewrite. The proof stays out of the code: `PROOFS.txt` lists each rule with the side conditions that were checked for each predicate. `compile` and `pl2detlog_check/3` also run the query in all three forms, each in a fresh process, and keep a form only if its output and success are Prolog's.
 
@@ -161,6 +162,56 @@ Microseconds per run on this machine (`swipl test/prolog/bench.pl`, SWI-Prolog 1
 | `anc(X, dee)`, all answers | 6.8 | 25.3 | 19.5 | 2.87 | Prolog |
 
 Plain Detlog is slower than Prolog wherever there is search. It builds every answer list in full and copies the environment for each answer, where Prolog backtracks. MNN takes that cost away where a rewrite applies (MEMO, accumulate, FUSE, UNFOLD), and is otherwise about as fast as Prolog. For small nondeterministic queries such as `anc/2`, Prolog stays fastest, and `compile` builds the Prolog form.
+
+### SUPEROPT: superoptimised closed forms
+
+A superoptimiser searches for the cheapest code that is equivalent to a computation. SUPEROPT does this for whole algorithms, in the SWI-Prolog module's Detlog MNN form. It brings together the other MNN tools:
+
+- **Shapes it finds** (loops, as in loop2):
+  - `p(B0, V0). p(N, S) :- N > B0, N1 is N - 1, p(N1, S1), S is S1 + g(N).`, with `g` a polynomial in `N` (guards `N > B0`, `B0 < N`, `N >= B0+1`, `B0+1 =< N`);
+  - `aggregate_all(sum(E), between(L, H, I), S)`, `findall(E, between(L, H, I), Es), sum_list(Es, S)` and `findall(Q, (between(L, H, I), Q is E), Qs), sum_list(Qs, S)`, with `E` a polynomial in `I`.
+- **The closed form** (as in AlgebraPLOp2) is fitted exactly, with rational coefficients, by Newton's forward differences.
+- **The proof** (induction, as in the Prolog Inductive Debugger) has two polynomial identities, checked by normal form:
+  - a recurrence: `F(B0) = V0` and `F(N) - F(N-1) = g(N)`, so `p(N, S)` holds exactly when `S = F(N)` for every integer `N >= B0` (the measure `N - B0` falls by 1), and `p` fails below `B0`;
+  - a sum: `G(-1) = 0` and `G(x) - G(x-1) = e(x)`, so the sum is `G(H) - G(L-1)` when `H >= L - 1`, and the empty range gives 0.
+- **The search** (search then prove, as in S2A2) enumerates expressions by cost:
+  - leaves: the variable, 1, 2, 3 and the target's coefficients;
+  - operations: `+` and `-` (cost 1) and `*` (cost 2);
+  - intermediate polynomials are limited to the target's degree, and their coefficients to max(3, the largest target coefficient);
+  - each candidate is identified by its polynomial normal form, so the first expression equal to the target is the cheapest in that grammar;
+  - if the search stops at its bound (cost 14 or 300,000 forms) before reaching the Horner form's cost, the Horner form is used and labelled as such.
+- **Types and fallback** (types, Detlog2): the closed form is guarded by `integer/1`. Any other call runs the original clauses (`p__so`), so floats, atoms and unbound arguments behave exactly as before.
+- **Kept only if checked**: `compile` and `check` keep the form only if its output is Prolog's.
+
+Each rewrite's note in `PROOFS.txt` gives the fitted polynomial, the two identities, the expression found, its cost, and whether it is the cheapest in the grammar. For example, `examples/sums.pl` gives:
+
+| predicate | closed form found | cost |
+| --- | --- | ---: |
+| `sumto/2` | `(N+1)*N//2` | 7 |
+| `sumsq/2` | `(N+N*(N*(N+(N+3))))//6` | 11 |
+| `sumcubes/2` | `((N+2)*N+1)*N*N//4` | 12 |
+| `odds/2` | `N*N` | 2 |
+| `steps/2` | `3*N+4` | 3 |
+
+The `sumsq/2` expression is cheaper than the textbook `N*(N+1)*(2*N+1)//6`, which costs 12. Both are proved equal to the recurrence.
+
+Microseconds per run (`swipl test/prolog/bench.pl`, SWI-Prolog 9.0.4):
+
+| query | Prolog µs | Detlog µs | Detlog MNN µs |
+| --- | ---: | ---: | ---: |
+| `sumto(10000, S)` | 2093 | 5048 | 2.8 |
+| `sumsq(10000, S)` | 2766 | 8575 | 3.2 |
+| `range_sum(1, 100000, S)` | 21125 | 68288 | 3.0 |
+| `range_sq(1, 100000, S)` | 43565 | 108875 | 3.3 |
+
+The cost of the closed form does not grow with `N`, so the speed-up grows with the input. These are algorithmic gains, not faster arithmetic.
+
+**Limits.**
+
+- "Cheapest" is relative to the grammar and cost model above, not to all programs.
+- The shapes are first-order recurrences with additive polynomial steps, and polynomial sums. Products such as factorial and second-order recurrences such as Fibonacci are left to MEMO.
+- A huge `N` that would exhaust the stack in Prolog returns at once in MNN. This is a difference in resource errors only.
+- The web app's JavaScript engine does not have SUPEROPT yet.
 
 ### Limits
 
@@ -186,6 +237,7 @@ Plain Detlog is slower than Prolog wherever there is search. It builds every ans
 swipl test/prolog/run_tests.pl            # 200 cases + the three-folder program
 swipl test/prolog/run_tests.pl --record   # write test/prolog/ios.txt again
 swipl test/prolog/bench.pl                # the timing table above
+swipl test/prolog/superopt_tests.pl       # SUPEROPT: 200 cases + proof checks (superopt_ios.txt)
 ```
 
 The 200 cases are:

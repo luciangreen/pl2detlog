@@ -23,6 +23,14 @@ const CASES = [
   { name: 'fuse the map into the fold', rule: 'mapfold',
     src: 'double(X, Y) :- Y is 2 * X.\nadd(X, A0, A) :- A is A0 + X.\ndoubles(L, D) :- maplist(double, L, D).\ntotal(L, S) :- foldl(add, L, 0, S).\nboth(L, D, S) :- doubles(L, D), total(D, S).\n',
     queries: ['both([1,2,3], D, S)', 'both([], D, S)', 'both([1,a], D, S)', 'both([1,2], D, 6)', 'both([1,2], D, 7)', 'both(L, D, S)'], limit: true },
+  { name: 'superopt: recurrences', rule: 'superopt',
+    src: 'sumto(0, 0).\nsumto(N, S) :- N > 0, N1 is N - 1, sumto(N1, S1), S is S1 + N.\nsq(0, 0).\nsq(N, S) :- N >= 1, N1 is N - 1, sq(N1, S1), S is N * N + S1.\nst(2, 10).\nst(N, S) :- 2 < N, N1 is N - 1, st(N1, S1), S is S1 + 3.\n',
+    queries: ['sumto(0, S)', 'sumto(7, S)', 'sumto(-2, S)', 'sumto(2.0, S)', 'sumto(3, 6)', 'sumto(3, 6.0)', 'sumto(a, S)', 'sq(6, S)', 'sq(1, S)', 'st(2, S)', 'st(5, S)', 'st(1, S)'] },
+  { name: 'superopt: sums over between/3', rule: 'superopt',
+    src: 'rs(L, H, S) :- aggregate_all(sum(I), between(L, H, I), S).\nrq(L, H, S) :- findall(Q, (between(L, H, I), Q is I * I), Qs), sum_list(Qs, S).\nrt(N, S) :- findall(I * (I + 1), between(1, N, I), Es), sum_list(Es, S).\n',
+    queries: ['rs(1, 10, S)', 'rs(5, 4, S)', 'rs(-3, 3, S)', 'rs(2, 2, S)', 'rs(1, a, S)', 'rq(-4, 6, S)', 'rq(3, 1, S)', 'rt(10, S)', 'rt(0, S)', 'rt(-5, S)'] },
+  { name: 'left alone: a product step (factorial)', rule: null,
+    src: 'fact(0, 1).\nfact(N, F) :- N > 0, N1 is N - 1, fact(N1, F1), F is N * F1.\n', queries: ['fact(6, F)'] },
   { name: 'left alone: a non-unit coefficient', rule: null,
     src: 'p(X, Y) :- between(1, 9, X), between(1, 9, Y), 2 * Y =:= X.\n', queries: ['p(X, Y)'] },
   { name: 'left alone: a fold that can fail', rule: null,
@@ -44,6 +52,41 @@ for (const c of CASES) {
     }
   });
 }
+
+// SUPEROPT on examples/sums.pl: 200 input/output pairs, the rewritten program against the original
+test('superopt: 200 input/output pairs agree with the original program', () => {
+  const ex = P.EXAMPLES.find(e => e.id === 'sums');
+  const rw = P.rewrite(ex.src);
+  assert.strictEqual(rw.steps.filter(s => s.rule === 'superopt').length, 8);
+  const qs = [];
+  for (let n = -3; n <= 36; n++) qs.push('sumto(' + n + ', S)');
+  for (let n = -2; n <= 27; n++) qs.push('sumsq(' + n + ', S)');
+  for (let n = 0; n <= 19; n++) qs.push('sumcubes(' + n + ', S)');
+  for (let n = 0; n <= 19; n++) qs.push('odds(' + n + ', S)');
+  for (let n = 0; n <= 19; n++) qs.push('steps(' + n + ', S)');
+  for (let i = 1; i <= 30; i++) qs.push('range_sum(' + (i % 7 - 3) + ', ' + (i - 10) + ', S)');
+  for (let i = 1; i <= 20; i++) qs.push('range_sq(' + (2 - i % 5) + ', ' + (i * 3 - 20) + ', S)');
+  for (let n = -2; n <= 17; n++) qs.push('tri_sum(' + n + ', S)');
+  assert.strictEqual(qs.length, 200);
+  for (const q of qs) assert.strictEqual(answers(rw.text, q), answers(ex.src, q), q);
+});
+
+test('superopt: the closed forms are checked without the search, and wrong ones are rejected', () => {
+  const ok = [[0, 0, 'S1 + N', '(N + 1) * N // 2'], [0, 0, 'S1 + N * N', '(N + N * (N * (N + (N + 3)))) // 6'],
+    [0, 0, 'S1 + N * N', 'N * (N + 1) * (2 * N + 1) // 6'], [0, 0, 'N * N * N + S1', '((N + 2) * N + 1) * N * N // 4'],
+    [1, 1, 'S1 + 2 * N - 1', 'N * N'], [2, 10, 'S1 + 3', '3 * N + 4']];
+  const bad = [[0, 0, 'S1 + N', 'N * (N - 1) // 2'], [0, 0, 'S1 + N * N', 'N * (N + 1) * (2 * N + 1) // 3'],
+    [1, 1, 'S1 + 2 * N - 1', 'N * N + 1'], [2, 10, 'S1 + 3', '2 * N + 6']];
+  for (const [b, v, st, c] of ok) assert.ok(P.superoptCheck(b, v, st, c), c);
+  for (const [b, v, st, c] of bad) assert.ok(!P.superoptCheck(b, v, st, c), 'rejected: ' + c);
+});
+
+test('superopt: big integers on the JIT', () => {
+  const ex = P.EXAMPLES.find(e => e.id === 'sums');
+  const c = P.convert(ex.src, { mnn: true, queries: ['sumcubes(100000, S)', 'sumsq(3000000, S)'] });
+  const got = c.queries.map(q => P.runDetlogFast(P.loadProgram(c.text), q.pred, q.vars, { stepLimit: 1e8 }).answers.map(a => a.text).join());
+  assert.deepStrictEqual(got, ['S = 25000500002500000000', 'S = 9000004500000500000']);
+});
 
 test('rewrite: a query is fused like a body (convert)', () => {
   const ex = P.EXAMPLES.find(e => e.id === 'lists');

@@ -211,7 +211,7 @@ The cost of the closed form does not grow with `N`, so the speed-up grows with t
 - "Cheapest" is relative to the grammar and cost model above, not to all programs.
 - The shapes are first-order recurrences with additive polynomial steps, and polynomial sums. Products such as factorial and second-order recurrences such as Fibonacci are left to MEMO.
 - A huge `N` that would exhaust the stack in Prolog returns at once in MNN. This is a difference in resource errors only.
-- The web app's JavaScript engine does not have SUPEROPT yet.
+- The web app has the same rule; see *SUPEROPT in the web app* below.
 
 ### Limits
 
@@ -403,6 +403,36 @@ Tests:
 - `test/swipl.test.js` runs every example's exported Detlog, in both forms, in SWI-Prolog.
 
 The native tier also got a fix. Each status variable now keeps one local, so both branches of an `if_commit/3` set the same one. That lets an if-then-else on integers, as in `collatz/2`, compile to a typed function: MNN `collatz(27, S)` takes 4 µs, against 403 µs in Prolog.
+
+**SUPEROPT in the web app.**
+
+The web app has the same rule as the SWI-Prolog module. It is source rewrite 4 in `src/rewrite.js`, run before conversion like *solve*, *accumulate* and *mapfold*, with:
+
+- the same shapes;
+- the same exact fit (BigInt fractions);
+- the same proof identities;
+- the same search grammar and cost model;
+- the same `integer/1` guard with the original clauses as fallback.
+
+So the JIT, the closure engine, the C export, back-conversion and the proof checker all run the closed form. Each rewrite's derivation is in `conv.algebra`, with the rule `superopt`. `P.superoptCheck(B0, V0, Step, Closed)` checks a closed form independently, without the search.
+
+The tests are in `test/algebra.test.js`:
+
+- the rewrites fire on recurrences and on sums, and leave factorial alone;
+- 200 input/output pairs on `examples/sums.pl` agree with the original program on the Prolog engine;
+- six closed forms are verified and four wrong ones are rejected;
+- big integers are correct on the JIT (`sumcubes(100000, S)` = 25000500002500000000).
+
+The `sums` example is in the app, so `npm test` also runs it through every engine, the proof checker and the C export.
+
+Microseconds per run (`node bench/superopt.js`, Node 22, `cc -O2`). The C export times itself with `-r 200000`, at a resolution of about 0.1 µs.
+
+| query | Prolog | plain Detlog (JIT) | MNN Detlog (JIT) | MNN Detlog, C export |
+| --- | ---: | ---: | ---: | ---: |
+| `sumto(10000, S)` | 35,339 | 419,371 | 2.1 | 0.2 |
+| `sumsq(10000, S)` | 48,292 | 364,935 | 2.7 | 0.3 |
+| `range_sum(1, 100000, S)` | 59,067 | 498,823 | 5.6 | 0.8 |
+| `range_sq(1, 100000, S)` | 171,963 | 961,463 | 7.5 | 1.0 |
 
 **What MNN removes.**
 - MEMO makes `fib` linear, so MNN `fib(21)` is faster than the exponential C.

@@ -142,5 +142,26 @@
   ],
   "sweep": "",
   "values": ""
+ },
+ {
+  "id": "sums",
+  "title": "Sums: superoptimised closed forms (SUPEROPT)",
+  "src": "% SUPEROPT examples: recurrences and sums that have exact polynomial closed forms.\n% MNN Detlog replaces each with the cheapest proved expression found by an exhaustive\n% search by cost (rule SUPEROPT), guarded by integer/1 with the original as fallback.\n\n% 0 + 1 + ... + N\nsumto(0, 0).\nsumto(N, S) :- N > 0, N1 is N - 1, sumto(N1, S1), S is S1 + N.\n\n% 1^2 + ... + N^2\nsumsq(0, 0).\nsumsq(N, S) :- N > 0, N1 is N - 1, sumsq(N1, S1), S is S1 + N * N.\n\n% 1^3 + ... + N^3\nsumcubes(0, 0).\nsumcubes(N, S) :- N >= 1, N1 is N - 1, sumcubes(N1, S1), S is N * N * N + S1.\n\n% odd numbers: 1 + 3 + ... + (2N - 1) = N^2, starting from base 1 -> 1\nodds(1, 1).\nodds(N, S) :- N > 1, N1 is N - 1, odds(N1, S1), S is S1 + 2 * N - 1.\n\n% a linear recurrence with a non-zero base value\nsteps(2, 10).\nsteps(N, S) :- 2 < N, N1 is N - 1, steps(N1, S1), S is S1 + 3.\n\n% sums over between/3, as Loop2 writes them\nrange_sum(L, H, S) :- aggregate_all(sum(I), between(L, H, I), S).\nrange_sq(L, H, S) :- findall(Q, (between(L, H, I), Q is I * I), Qs), sum_list(Qs, S).\ntri_sum(N, S) :- aggregate_all(sum(I * (I + 1)), between(1, N, I), S).\n\n% not superoptimised: the step is not an added polynomial\nfact(0, 1).\nfact(N, F) :- N > 0, N1 is N - 1, fact(N1, F1), F is N * F1.\n",
+  "queries": [
+   "sumto(100, S)",
+   "sumsq(20, S)",
+   "sumcubes(9, S)",
+   "odds(6, S)",
+   "steps(9, S)",
+   "range_sum(1, 10, S)",
+   "range_sum(5, 4, S)",
+   "range_sq(-3, 3, S)",
+   "tri_sum(10, S)",
+   "sumto(2.5, S)",
+   "sumsq(-1, S)",
+   "fact(5, F)"
+  ],
+  "sweep": "sumto(N, S)",
+  "values": "0..40 by 5"
  }
 ];})(typeof module !== 'undefined' && module.exports ? (globalThis.PL2D = globalThis.PL2D || {}) : (window.PL2D = window.PL2D || {}));

@@ -6544,7 +6544,10 @@ dl_facts_k(Fs, Pat, K) :- Fs = [F|Fs1], if_commit((copy_term(F, F1), F1 = Pat, d
         mf([X|Xs], [Y|Ys], B0, B) :- Y is E1, B1 is E2, mf(Xs, Ys, B1, B).
       Same answers in the same order (for an unbound L both enumerate lists by length), and the same
       errors: an error can only come from Y is E1 (X not a number), since Y and B0 are then numbers and
-      B is E2 cannot fail or raise; that error is met on the same element in both. D is still built. */
+      B is E2 cannot fail or raise; that error is met on the same element in both. D is still built.
+
+   4. SUPEROPT: a counting-down recurrence with an added polynomial step, and a polynomial sum over
+      between/3, get the cheapest proved closed form (see the derivation at superoptRec below). */
 (function (P) {
   'use strict';
   const D = P.deref;
@@ -6721,6 +6724,202 @@ dl_facts_k(Fs, Pat, K) :- Fs = [F|Fs1], if_commit((copy_term(F, F1), F1 = Pat, d
   }
   P.fuseQuery = fuseQuery;
 
+
+  // ---- 4. SUPEROPT: the cheapest proved closed form ----
+  // A recurrence  p(B0, V0).  p(N, S) :- N > B0, N1 is N - 1, p(N1, S1), S is S1 + g(N).  (g a polynomial in N)
+  // and a sum  aggregate_all(sum(E), between(L, H, I), S)  /  findall(E, between(L, H, I), Es), sum_list(Es, S)
+  // /  findall(Q, (between(L, H, I), Q is E), Qs), sum_list(Qs, S)  (E a polynomial in I) are given a closed
+  // form, fitted exactly (Newton's forward differences over the rationals) and proved by two polynomial
+  // identities, checked by normal form:
+  //   recurrence: F(B0) = V0 and F(N) - F(N-1) = g(N), so by induction on N - B0 (it falls by 1 to the base)
+  //               p(N, S) <=> S = F(N) for every integer N >= B0, and p fails for integers below B0;
+  //   sum:        G(-1) = 0 and G(x) - G(x-1) = e(x), so the sum over [L, H] is G(H) - G(L-1) when H >= L - 1,
+  //               and the empty range (H < L) gives 0.
+  // The expression is the cheapest equal one in a grammar, found by enumerating expressions by cost (the
+  // variable, 1, 2, 3 and the target's coefficients; + and - cost 1, * costs 2; intermediate polynomials of at
+  // most the target's degree, with coefficients at most max(3, the largest target coefficient)), each
+  // identified by its normal form: the first equal to the target is the cheapest.  At the search bound the
+  // Horner form is used and labelled.  The closed form is used only for integers; any other call runs the
+  // original clauses, so other arguments behave exactly as before.
+  const Q = {
+    of: (n, d = 1n) => { n = BigInt(n); d = BigInt(d); if (d < 0n) { n = -n; d = -d; } const g = gcdB(n < 0n ? -n : n, d) || 1n; return { n: n / g, d: d / g }; },
+    add: (a, b) => Q.of(a.n * b.d + b.n * a.d, a.d * b.d), sub: (a, b) => Q.of(a.n * b.d - b.n * a.d, a.d * b.d),
+    mul: (a, b) => Q.of(a.n * b.n, a.d * b.d), zero: a => a.n === 0n, eq: (a, b) => a.n === b.n && a.d === b.d
+  };
+  function gcdB(a, b) { while (b) { [a, b] = [b, a % b]; } return a; }
+  const pTrim = p => { p = p.slice(); while (p.length && Q.zero(p[p.length - 1])) p.pop(); return p; };
+  const pAdd = (a, b) => pTrim(Array.from({ length: Math.max(a.length, b.length) }, (_, i) => Q.add(a[i] || Q.of(0), b[i] || Q.of(0))));
+  const pNeg = a => a.map(c => Q.of(-c.n, c.d));
+  const pSub = (a, b) => pAdd(a, pNeg(b));
+  const pMul = (a, b) => { if (!a.length || !b.length) return []; const r = Array.from({ length: a.length + b.length - 1 }, () => Q.of(0)); a.forEach((x, i) => b.forEach((y, j) => { r[i + j] = Q.add(r[i + j], Q.mul(x, y)); })); return pTrim(r); };
+  const pEval = (p, x) => p.reduceRight((acc, c) => Q.add(c, Q.mul(acc, x)), Q.of(0));
+  const pShift = (p, k) => p.reduceRight((acc, c) => pAdd([c], pMul(acc, [Q.of(k), Q.of(1)])), []); // p(x + k)
+  const pEq = (a, b) => { a = pTrim(a); b = pTrim(b); return a.length === b.length && a.every((c, i) => Q.eq(c, b[i])); };
+  // an expression over + - * ^ and integers in the one variable v, as a polynomial; null for anything else
+  function polyOf(t, v) {
+    t = D(t);
+    if (t === v) return [Q.of(0), Q.of(1)];
+    if (t.t === 'n') return !t.f ? pTrim([Q.of(t.v)]) : null;
+    if (t.t !== 'c') return null;
+    if (t.a.length === 1 && t.f === '-') { const a = polyOf(t.a[0], v); return a && pNeg(a); }
+    if (t.a.length !== 2) return null;
+    if (t.f === '^' || t.f === '**') { const e = D(t.a[1]); const a = polyOf(t.a[0], v); if (!a || e.t !== 'n' || e.f || e.v < 0 || e.v > 8) return null; let r = [Q.of(1)]; for (let i = 0; i < e.v; i++) r = pMul(r, a); return r; }
+    const a = polyOf(t.a[0], v), b = polyOf(t.a[1], v); if (!a || !b) return null;
+    return t.f === '+' ? pAdd(a, b) : t.f === '-' ? pSub(a, b) : t.f === '*' ? pMul(a, b) : null;
+  }
+  // a polynomial in two variables would be needed for S1 + g(N); instead: E with S1 = 0, 1, 2 must be g, g + 1, g + 2
+  function addend(e, s1, n) {
+    const at = k => polyOf(subst(e, new Map([[s1, Int(k)]])), n);
+    const g = at(0), g1 = at(1), g2 = at(2);
+    return g && g1 && g2 && pEq(pSub(g1, g), [Q.of(1)]) && pEq(pSub(g2, g), [Q.of(2)]) ? g : null;
+  }
+  function subst(t, m) { t = D(t); if (t.t === 'v') return m.has(t) ? m.get(t) : t; if (t.t === 'c') return Cmp(t.f, t.a.map(u => subst(u, m))); return t; }
+  // the polynomial through (x0, ys[0]), (x0 + 1, ys[1]), ...: sum_k diff_k * C(x - x0, k)
+  function interp(x0, ys) {
+    let p = [], row = ys.slice(), k = 0;
+    while (row.length) {
+      let b = [Q.of(1)], f = 1n;
+      for (let i = 1; i <= k; i++) { b = pMul(b, [Q.of(-x0 - i + 1), Q.of(1)]); f *= BigInt(i); }
+      p = pAdd(p, b.map(c => Q.mul(c, Q.of(row[0].n * 1n, row[0].d * f))));
+      row = row.slice(1).map((y, i) => Q.sub(y, row[i])); k++;
+    }
+    return pTrim(p);
+  }
+  // P = Qi / d with Qi integer coefficients (as BigInt)
+  function integral(p) { let d = 1n; for (const c of p) d = d / gcdB(d, c.d) * c.d; return { q: p.map(c => c.n * (d / c.d)), d }; }
+  // the search over Number polynomials (coefficients bounded), keyed by their text
+  function superopt(target) {
+    if (target.length <= 1) return { tree: { c: target.length ? target[0] : 0 }, cost: 0, how: 'optimal' };
+    const deg = target.length - 1, bound = Math.max(3, ...target.map(Math.abs));
+    const consts = [...new Set([1, 2, 3, ...target.map(Math.abs).filter(c => c > 0 && c <= 20)])];
+    const H = horner(target);
+    const maxCost = Math.min(H.cost - 1, 14), key = p => p.join(',');
+    const trim = p => { p = p.slice(); while (p.length && p[p.length - 1] === 0) p.pop(); return p; };
+    const ops = { '+': [1, (a, b) => trim(Array.from({ length: Math.max(a.length, b.length) }, (_, i) => (a[i] || 0) + (b[i] || 0)))],
+      '-': [1, (a, b) => trim(Array.from({ length: Math.max(a.length, b.length) }, (_, i) => (a[i] || 0) - (b[i] || 0)))],
+      '*': [2, (a, b) => { if (!a.length || !b.length) return []; const r = new Array(a.length + b.length - 1).fill(0); a.forEach((x, i) => b.forEach((y, j) => { r[i + j] += x * y; })); return trim(r); }] };
+    const seen = new Set(), levels = [[]];
+    const put = (p, tree, lv) => { const k = key(p); if (seen.has(k)) return false; seen.add(k); lv.push([p, tree]); return true; };
+    put([0, 1], { x: true }, levels[0]); for (const c of consts) put([c], { c }, levels[0]);
+    const tk = key(target); let nodes = 0;
+    for (let c = 1; c <= maxCost; c++) {
+      const lv = []; levels.push(lv);
+      for (const [op, [oc, f]] of Object.entries(ops)) {
+        const a = c - oc; if (a < 0) continue;
+        for (let ca = 0; ca <= a; ca++) {
+          const cb = a - ca; if (op !== '-' && ca > cb) continue;
+          for (const [pa, ta] of levels[ca]) for (const [pb, tb] of levels[cb]) {
+            const p = f(pa, pb);
+            if (p.length - 1 > deg || p.some(x => Math.abs(x) > bound)) continue;
+            if (put(p, { op, a: ta, b: tb }, lv) && key(p) === tk) return { tree: { op, a: ta, b: tb }, cost: c, how: 'optimal' };
+          }
+        }
+      }
+      nodes += lv.length; if (nodes > 300000) return { tree: H.tree, cost: H.cost, how: 'horner (search complete to cost ' + c + ')' };
+    }
+    return { tree: H.tree, cost: H.cost, how: 'optimal' };
+  }
+  function horner(t) {
+    const r = t.slice().reverse(); let tree = { c: r[0] }, cost = 0;
+    for (const k of r.slice(1)) {
+      if (tree.c === 1) tree = { x: true }; else { tree = { op: '*', a: tree, b: { x: true } }; cost += 2; }
+      if (k > 0) { tree = { op: '+', a: tree, b: { c: k } }; cost++; } else if (k < 0) { tree = { op: '-', a: tree, b: { c: -k } }; cost++; }
+    }
+    return { tree, cost };
+  }
+  const treeTerm = (tr, x) => tr.x ? x : tr.op ? Cmp(tr.op, [treeTerm(tr.a, x), treeTerm(tr.b, x)]) : Int(tr.c);
+  // the closed form of the rational polynomial p in x: an expression, its cost and how it was found
+  function formula(p, x) {
+    const { q, d } = integral(p);
+    const safe = q.every(c => c >= -9007199254740991n && c <= 9007199254740991n);
+    const r = safe ? superopt(q.map(Number)) : Object.assign(horner(q.map(Number)), { how: 'horner (large coefficients)' });
+    const e = treeTerm(r.tree, x);
+    return d === 1n ? { e, cost: r.cost, how: r.how } : { e: Cmp('//', [e, Int(d)]), cost: r.cost + 4, how: r.how };
+  }
+  const pText = p => p.map((c, i) => Q.zero(c) ? null : (c.d === 1n ? String(c.n) : c.n + '/' + c.d) + (i ? '*x' + (i > 1 ? '^' + i : '') : '')).filter(Boolean).join(' + ') || '0';
+  const howText = h => h === 'optimal' ? 'the cheapest expression in the search grammar' : 'the Horner form: ' + h;
+
+  // a recurrence: the predicate's new clauses, or null
+  function superoptRec(prog, k, steps) {
+    if (!k.endsWith('/2') || prog.dynamic.has(k)) return null;
+    const cls = prog.preds.get(k); if (!cls || cls.length !== 2) return null;
+    const name = k.slice(0, -2);
+    const [b, r] = cls; const hb = D(b.head);
+    if (!isTrue(b.body) || !intC(hb.a[0]) || !intC(hb.a[1])) return null;
+    const B0 = D(hb.a[0]).v, V0 = D(hb.a[1]).v;
+    const h = D(r.head); const N = D(h.a[0]), S = D(h.a[1]); if (!isV(N) || !isV(S) || N === S) return null;
+    const gs = flat(r.body).map(D); if (gs.length !== 4) return null;
+    const isN = t => D(t) === N, isInt = (t, v) => intC(t) && D(t).v === v;
+    const guard = g => keyOf(g) === '>/2' && isN(g.a[0]) && isInt(g.a[1], B0) || keyOf(g) === '</2' && isInt(g.a[0], B0) && isN(g.a[1]) ||
+      keyOf(g) === '>=/2' && isN(g.a[0]) && isInt(g.a[1], B0 + 1) || keyOf(g) === '=</2' && isInt(g.a[0], B0 + 1) && isN(g.a[1]);
+    const gi = gs.findIndex(guard);
+    const di = gs.findIndex(g => keyOf(g) === 'is/2' && isV(g.a[0]) && D(g.a[0]) !== S && (e => keyOf(e) === '-/2' && isN(e.a[0]) && isInt(e.a[1], 1) || keyOf(e) === '+/2' && isN(e.a[0]) && isInt(e.a[1], -1))(D(g.a[1])));
+    if (gi < 0 || di < 0) return null;
+    const N1 = D(gs[di].a[0]);
+    const ri = gs.findIndex(g => keyOf(g) === k && D(g.a[0]) === N1 && isV(g.a[1]));
+    const si = gs.findIndex(g => keyOf(g) === 'is/2' && D(g.a[0]) === S);
+    if (ri < 0 || si < 0 || !(di < ri && ri < si) || new Set([gi, di, ri, si]).size !== 4) return null;
+    const S1 = D(gs[ri].a[1]); const E = D(gs[si].a[1]);
+    if (!vars(E).every(v => v === S1 || v === N)) return null;
+    const g = addend(E, S1, N); if (!g) return null;
+    // F through B0 .. B0 + deg(g) + 2; then the proof
+    let acc = Q.of(V0); const ys = [acc];
+    for (let i = 1; i <= g.length + 1; i++) { acc = Q.add(acc, pEval(g, Q.of(B0 + i))); ys.push(acc); }
+    const F = interp(B0, ys);
+    if (!Q.eq(pEval(F, Q.of(B0)), Q.of(V0)) || !pEq(pSub(F, pShift(F, -1)), g)) return null;
+    const Nv = Var('N'), Sv = Var('S'), fm = formula(F, Nv);
+    const so = name + '__so';
+    const ren = t => { t = D(t); if (t.t === 'c') return Cmp(t.f === name && t.a.length === 2 ? so : t.f, t.a.map(ren)); return t; };
+    const clauses = [Cmp(':-', [Cmp(name, [Nv, Sv]), Cmp(';', [Cmp('->', [Cmp('integer', [Nv]), conj([Cmp('>=', [Nv, Int(B0)]), Cmp('is', [Sv, fm.e])])]), Cmp(so, [Nv, Sv])])])];
+    for (const c of cls) clauses.push(isTrue(c.body) ? ren(c.head) : Cmp(':-', [ren(c.head), ren(c.body)]));
+    steps.push({ pred: k, rule: 'superopt', proof: 'superoptimise the recurrence ' + k + ' (base ' + name + '(' + B0 + ', ' + V0 + '), step ' + show(gs[si]) + '): closed form F(N) = ' + pText(F) +
+      '; proved: F(' + B0 + ') = ' + V0 + ' and F(N) - F(N-1) = the step, as polynomial identities, so by induction on N - ' + B0 + ', ' + name + '(N, S) holds exactly when S = F(N) for every integer N >= ' + B0 + ' and fails below; written ' + show(fm.e) + ', cost ' + fm.cost + ', ' + howText(fm.how) + '; used when integer(N), else ' + so + ' (the original clauses)' });
+    return clauses;
+  }
+  // a sum over between/3 in a body: rewrites gs in place
+  function superoptSums(gs, steps, k) {
+    let changed = false;
+    for (let i = 0; i < gs.length; i++) {
+      const g = D(gs[i]); let L, Hh, I, E, S, n = 1;
+      if (keyOf(g) === 'aggregate_all/3' && keyOf(g.a[0]) === 'sum/1' && keyOf(g.a[1]) === 'between/3') {
+        const bt = D(g.a[1]); [L, Hh, I] = bt.a.map(D); E = D(D(g.a[0]).a[0]); S = D(g.a[2]);
+      } else if (keyOf(g) === 'findall/3' && i + 1 < gs.length && keyOf(gs[i + 1]) === 'sum_list/2' && D(D(gs[i + 1]).a[0]) === D(g.a[2]) && isV(g.a[2])) {
+        const Es = D(g.a[2]); if (gs.some((u, j) => j !== i && j !== i + 1 && occurs(Es, u))) continue;
+        const goal = D(g.a[1]), tmpl = D(g.a[0]); S = D(D(gs[i + 1]).a[1]); n = 2;
+        if (keyOf(goal) === 'between/3') { [L, Hh, I] = goal.a.map(D); E = tmpl; }
+        else if (keyOf(goal) === ',/2' && keyOf(goal.a[0]) === 'between/3' && keyOf(goal.a[1]) === 'is/2' && D(D(goal.a[1]).a[0]) === tmpl && isV(tmpl)) {
+          [L, Hh, I] = D(goal.a[0]).a.map(D); E = D(D(goal.a[1]).a[1]);
+        } else continue;
+      } else continue;
+      if (!isV(I) || !isV(S) || !(isV(L) || intC(L)) || !(isV(Hh) || intC(Hh)) || !vars(E).every(v => v === I)) continue;
+      if (occurs(I, Cmp('f', gs.filter((_, j) => j < i || j >= i + n)))) continue;
+      const e = polyOf(E, I); if (!e) continue;
+      let acc = Q.of(0); const ys = [];
+      for (let x = 0; x <= e.length + 1; x++) { acc = Q.add(acc, pEval(e, Q.of(x))); ys.push(acc); }
+      const G = interp(0, ys), Gm = pShift(G, -1);
+      if (!Q.zero(pEval(G, Q.of(-1))) || !pEq(pSub(G, Gm), e)) continue;
+      const X = Var('X'), fm = formula(G, X);
+      const eh = subst(fm.e, new Map([[X, Hh]]));
+      let el, guard;
+      if (intC(L)) { const v = pEval(G, Q.of(D(L).v - 1)); el = Int(v.n); guard = Cmp('integer', [Hh]); }
+      else { el = subst(formula(Gm, X).e, new Map([[X, L]])); guard = conj([Cmp('integer', [L]), Cmp('integer', [Hh])]); }
+      const orig = conj(gs.slice(i, i + n));
+      const diff = intC(el) && D(el).v === 0 ? eh : Cmp('-', [eh, el]);
+      const repl = Cmp(';', [Cmp('->', [guard, Cmp(';', [Cmp('->', [Cmp('<', [Hh, L]), Cmp('=', [S, Int(0)])]), Cmp('is', [S, diff])])]), orig]);
+      steps.push({ pred: k, rule: 'superopt', proof: 'superoptimise the sum of ' + show(E) + ' over between(' + show(L) + ', ' + show(Hh) + ', ' + show(I) + '): G(x) = ' + pText(G) + '; proved: G(-1) = 0 and G(x) - G(x-1) = ' + show(E) + ' (polynomial identity), so the sum is G(H) - G(L-1) when H >= L - 1 and 0 for an empty range; G written ' + show(fm.e) + ', cost ' + fm.cost + ', ' + howText(fm.how) + '; used when the bounds are integers, else the original goals' });
+      gs.splice(i, n, repl); changed = true;
+    }
+    return changed;
+  }
+  P.superoptCheck = function (b0, v0, stepText, closedText) { // an independent check of a closed form (no search)
+    const t = P.readTerm('f(N, S1, ' + stepText + ', ' + closedText + ')').term; const [N, S1, E, C0] = D(t).a.map(D);
+    const g = addend(E, S1, N); if (!g) return false;
+    let C = C0, d = 1n; if (keyOf(C0) === '///2' && intC(C0.a[1]) && D(C0.a[1]).v > 0) { C = D(C0.a[0]); d = BigInt(D(C0.a[1]).v); }
+    const q = polyOf(C, N); if (!q) return false;
+    const F = q.map(c => Q.mul(c, Q.of(1n, d)));
+    return Q.eq(pEval(F, Q.of(b0)), Q.of(v0)) && pEq(pSub(F, pShift(F, -1)), g);
+  };
+
   function rewrite(src) {
     let prog;
     try { prog = P.loadProgram(src); } catch (e) { return { text: src, steps: [] }; }
@@ -6729,14 +6928,16 @@ dl_facts_k(Fs, Pat, K) :- Fs = [F|Fs1], if_commit((copy_term(F, F1), F1 = Pat, d
     const extra = new Map(); // fused predicates (rule 3)
     for (const k of prog.order) {
       const cls = prog.preds.get(k);
+      const so = superoptRec(prog, k, steps);
+      if (so) { replaced.set(k, so); continue; }
       const acc = accumulate(prog, k, steps);
       if (acc) { replaced.set(k, acc); continue; }
       let changed = false;
       const out = cls.map(c => {
         if (isTrue(c.body)) return c.head;
         const gs = flat(c.body);
-        const a = solveBody(prog, gs, steps, k), b = fuseBody(prog, gs, steps, k, extra);
-        if (a || b) { changed = true; return Cmp(':-', [c.head, conj(gs)]); }
+        const a = solveBody(prog, gs, steps, k), b = fuseBody(prog, gs, steps, k, extra), c2 = superoptSums(gs, steps, k);
+        if (a || b || c2) { changed = true; return Cmp(':-', [c.head, conj(gs)]); }
         return Cmp(':-', [c.head, c.body]);
       });
       if (changed) replaced.set(k, out);
@@ -8175,6 +8376,27 @@ static double ref_ms(void (*run)(long)) {
   ],
   "sweep": "",
   "values": ""
+ },
+ {
+  "id": "sums",
+  "title": "Sums: superoptimised closed forms (SUPEROPT)",
+  "src": "% SUPEROPT examples: recurrences and sums that have exact polynomial closed forms.\n% MNN Detlog replaces each with the cheapest proved expression found by an exhaustive\n% search by cost (rule SUPEROPT), guarded by integer/1 with the original as fallback.\n\n% 0 + 1 + ... + N\nsumto(0, 0).\nsumto(N, S) :- N > 0, N1 is N - 1, sumto(N1, S1), S is S1 + N.\n\n% 1^2 + ... + N^2\nsumsq(0, 0).\nsumsq(N, S) :- N > 0, N1 is N - 1, sumsq(N1, S1), S is S1 + N * N.\n\n% 1^3 + ... + N^3\nsumcubes(0, 0).\nsumcubes(N, S) :- N >= 1, N1 is N - 1, sumcubes(N1, S1), S is N * N * N + S1.\n\n% odd numbers: 1 + 3 + ... + (2N - 1) = N^2, starting from base 1 -> 1\nodds(1, 1).\nodds(N, S) :- N > 1, N1 is N - 1, odds(N1, S1), S is S1 + 2 * N - 1.\n\n% a linear recurrence with a non-zero base value\nsteps(2, 10).\nsteps(N, S) :- 2 < N, N1 is N - 1, steps(N1, S1), S is S1 + 3.\n\n% sums over between/3, as Loop2 writes them\nrange_sum(L, H, S) :- aggregate_all(sum(I), between(L, H, I), S).\nrange_sq(L, H, S) :- findall(Q, (between(L, H, I), Q is I * I), Qs), sum_list(Qs, S).\ntri_sum(N, S) :- aggregate_all(sum(I * (I + 1)), between(1, N, I), S).\n\n% not superoptimised: the step is not an added polynomial\nfact(0, 1).\nfact(N, F) :- N > 0, N1 is N - 1, fact(N1, F1), F is N * F1.\n",
+  "queries": [
+   "sumto(100, S)",
+   "sumsq(20, S)",
+   "sumcubes(9, S)",
+   "odds(6, S)",
+   "steps(9, S)",
+   "range_sum(1, 10, S)",
+   "range_sum(5, 4, S)",
+   "range_sq(-3, 3, S)",
+   "tri_sum(10, S)",
+   "sumto(2.5, S)",
+   "sumsq(-1, S)",
+   "fact(5, F)"
+  ],
+  "sweep": "sumto(N, S)",
+  "values": "0..40 by 5"
  }
 ];})(typeof module !== 'undefined' && module.exports ? (globalThis.PL2D = globalThis.PL2D || {}) : (window.PL2D = window.PL2D || {}));
 
